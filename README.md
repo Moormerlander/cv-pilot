@@ -23,7 +23,7 @@ die OBD-Abfragen sind auf den Ducato abgestimmt (Header für AdBlue und Kilomete
 
 ```
 firmware/
-  cv-pilot.yaml               ESPHome-Konfiguration (Version 0.2.8)
+  cv-pilot.yaml               ESPHome-Konfiguration (Version 0.2.10)
   secrets.yaml.example        Vorlage für WLAN-Zugangsdaten
 gehaeuse/
   cv-pilot-gehaeuse-ssd1306.scad   Gehäuse für 0,91"-Display + Halterung (Version 2.2)
@@ -117,7 +117,7 @@ Das Gerät **CV-Pilot** erscheint mit drei Unter-Geräten:
 
 ![Entitäten](docs/bilder/cv-pilot-entitaeten.png)
 
-Die Bordspannung kommt aus dem Motorsteuergerät (PID `0142`), weil viele OBD-Adapter mit `ATRV` deutlich daneben liegen. Der Adapterwert steht zum Vergleich als Diagnose-Entität „Bordspannung Adapter“ bereit; im Sparmodus wird er automatisch um die gelernte Abweichung korrigiert.
+Die Bordspannung kommt aus dem Motorsteuergerät (PID `0142`), weil viele OBD-Adapter mit `ATRV` deutlich daneben liegen. Der Adapterwert steht zum Vergleich als Diagnose-Entität „Bordspannung Adapter“ bereit; im Sparmodus wird er automatisch um die gelernte Abweichung korrigiert. Zusätzlich hält „Startspannung“ den tiefsten Wert beim Anlassen fest – ein guter Frühindikator für eine schwächelnde Starterbatterie.
 
 ### Einrichten im Fahrzeug
 
@@ -129,7 +129,7 @@ Die Bordspannung kommt aus dem Motorsteuergerät (PID `0142`), weil viele OBD-Ad
 
 | Teil | Version |
 |---|---|
-| Firmware `cv-pilot.yaml` | 0.2.8 |
+| Firmware `cv-pilot.yaml` | 0.2.10 |
 | Gehäuse 0,91" | 2.2 |
 | Gehäuse 1,3" | 1.8 |
 

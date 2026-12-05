@@ -1,5 +1,5 @@
 # =================================================================
-# CV-Pilot (CamperVan-Pilot) – Version 0.2.8
+# CV-Pilot (CamperVan-Pilot) – Version 0.2.10
 #
 # -----------------------------------------------------------------
 # BENÖTIGTE HARDWARE
@@ -40,6 +40,24 @@
 #    Libelle einbauen ("Quereinbau"), danach kalibrieren
 #
 # -----------------------------------------------------------------
+#
+# Änderungen 0.2.10 gegenüber 0.2.9:
+#  - Entität "Öltemperatur" ganz entfernt (der Ducato liefert über PID
+#    015C keinen Wert, seit 0.2.9 wurde sie auch nicht mehr abgefragt)
+#
+# Änderungen 0.2.9 gegenüber 0.2.8:
+#  - Libelle wird bei laufendem Motor geglättet (Motorvibrationen
+#    ließen die Blase um bis zu ±1° springen); bei Motor aus wie bisher
+#    ohne Verzögerung
+#  - Neu: "Startspannung" – tiefste Spannung beim Anlassen. Solange der
+#    Motor nicht läuft, wird die Adapterspannung jede Sekunde (Zündung an:
+#    alle 0,5 s) gelesen; das belastet den CAN-Bus nicht. Die Abweichung
+#    des Adapters wird nur noch bei laufendem Motor gelernt
+#  - Bordspannung geht nur noch bei Änderung ab 0,1 V an Home Assistant
+#  - Öltemperatur (015C) wird nicht mehr abgefragt – der Ducato liefert
+#    dort nur FF (ungültig)
+#  - Bluetooth-Suche läuft nur noch, solange der OBD-Adapter nicht
+#    verbunden ist (entlastet Funk/WLAN)
 #
 # Änderungen 0.2.8 gegenüber 0.2.7:
 #  - Bordspannung kommt jetzt aus dem Motorsteuergerät (PID 0142) statt
@@ -223,7 +241,7 @@ esphome:
   comment: "CamperVan-Pilot: Libelle (MPU6050/SH1106), Kompass (MMC5603), OBD BLE"
   project:
     name: "holger.cv-pilot"
-    version: "0.2.8"
+    version: "0.2.10"
 
   # Unter-Geräte in Home Assistant
   #   relation: child = Teil dieses ESP (Sensor steckt im Gehäuse)
@@ -514,6 +532,14 @@ globals:
     type: uint32_t
     restore_value: no
     initial_value: "0"
+  - id: crank_min            # tiefste Spannung, solange der Motor steht
+    type: float
+    restore_value: no
+    initial_value: "99"
+  - id: crank_ms             # Zeitpunkt dieses Tiefstwerts (0 = keiner)
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
   - id: dtc_count            # Anzahl Fehlercodes laut 0101
     type: int
     restore_value: no
@@ -556,6 +582,8 @@ ble_client:
         # nicht schon wieder abgebrochen ist
         - lambda: 'id(elm_ready) = id(vgate)->connected();'
         - logger.log: "ELM327 Initialisierung abgeschlossen"
+        # Adapter verbunden -> Bluetooth-Suche wird nicht mehr gebraucht
+        - esp32_ble_tracker.stop_scan:
     on_disconnect:
       then:
         - lambda: |-
@@ -564,7 +592,11 @@ ble_client:
             id(diag_mode) = false;
         # eingereihte Befehle verwerfen, sonst wartet jeder 12 s ins Leere
         - script.stop: send_cmd
+        - lambda: 'id(last_rpm) = 0;'
         - logger.log: "Vgate getrennt – Befehls-Warteschlange geleert"
+        # zum Wiederverbinden muss der Adapter wieder gesucht werden
+        - esp32_ble_tracker.start_scan:
+            continuous: true
 
 
 # ============================================================
@@ -740,13 +772,23 @@ script:
               float raw_v = strtof(s.c_str(), nullptr);
               id(obd_voltage_adapter).publish_state(raw_v);
               routine = true;
-              if (id(v42_ms) != 0 && millis() - id(v42_ms) < 15000) {
+              // Abweichung nur bei laufendem Motor lernen (beim Anlassen
+              // passen ATRV und der letzte 0142-Wert nicht zusammen)
+              if (id(last_rpm) > 0.0f && id(v42_ms) != 0 && millis() - id(v42_ms) < 15000) {
                 float off = id(v42_last) - raw_v;
                 if (fabsf(off) < 3.0f) id(atrv_offset) = off;
-              } else {
+              } else if (id(v42_ms) == 0 || millis() - id(v42_ms) > 15000) {
                 id(obd_voltage).publish_state(raw_v + id(atrv_offset));
               }
               float v = raw_v + id(atrv_offset);
+              // Startspannung: Tiefstwert merken, solange der Motor steht
+              // (alter Tiefstwert verfällt nach 15 s)
+              if (id(last_rpm) == 0.0f) {
+                if (id(crank_ms) == 0 || v < id(crank_min) || millis() - id(crank_ms) > 15000) {
+                  id(crank_min) = v;
+                  id(crank_ms) = millis();
+                }
+              }
               if (!id(ecu_awake) && v >= 13.0f) {
                 id(ecu_awake) = true;
                 id(nodata_count) = 0;
@@ -775,6 +817,7 @@ script:
                 id(nodata_count)++;
                 if (id(nodata_count) >= 6 && id(ecu_awake)) {
                   id(ecu_awake) = false;
+                  id(last_rpm) = 0;
                   ESP_LOGI("obd", "Steuergerät antwortet nicht -> Sparmodus");
                 }
               } else {
@@ -823,6 +866,15 @@ script:
               if (pid == "0C" && need(2)) {
                 float rpm = (hb(p + 4) * 256 + hb(p + 6)) / 4.0f;
                 if (rpm < 400.0f) rpm = 0.0f;
+                // Motor springt an -> tiefste Spannung beim Anlassen melden
+                if (id(last_rpm) == 0.0f && rpm > 0.0f) {
+                  if (id(crank_ms) != 0 && millis() - id(crank_ms) < 20000 && id(crank_min) < 50.0f) {
+                    id(obd_crank_v).publish_state(id(crank_min));
+                    ESP_LOGI("obd", "Motorstart – Startspannung %.1f V", id(crank_min));
+                  }
+                  id(crank_ms) = 0;
+                  id(crank_min) = 99.0f;
+                }
                 id(last_rpm) = rpm;
                 id(obd_rpm).publish_state(rpm);
                 ecu_answer = true; routine = true;
@@ -905,17 +957,6 @@ script:
                   id(obd_ambient).publish_state(NAN);
                 } else {
                   id(obd_ambient).publish_state(a - 40);
-                }
-                ecu_answer = true; routine = true;
-              } else if (pid == "5C" && need(1)) {
-                // ---- Öltemperatur: A - 40 (FF = ungültig, ergab 215 °C) ----
-                int a = hb(p + 4);
-                if (a == 0xFF || a - 40 > 160) {
-                  ESP_LOGW("obd", "015C Rohwert %02X ungültig – verworfen", a);
-                  id(obd_oil).publish_state(NAN);
-                } else {
-                  ESP_LOGD("obd", "015C Rohwert %02X -> Öl %d °C", a, a - 40);
-                  id(obd_oil).publish_state(a - 40);
                 }
                 ecu_answer = true; routine = true;
               } else if (pid == "33" && need(1)) {
@@ -1100,7 +1141,14 @@ sensor:
       float ay = id(accel_y).state;
       float az = id(accel_z).state;
 
-      return atan2(ay, az) * 180.0f / M_PI - id(offset_x);
+      float raw = atan2(ay, az) * 180.0f / M_PI - id(offset_x);
+      // Motor läuft -> Vibrationen glätten (gleitender Mittelwert, ~1 s),
+      // Motor aus -> sofort, ohne Verzögerung
+      static float filt = NAN;
+      bool engine_on = id(elm_ready) && id(last_rpm) > 0.0f;
+      if (!engine_on || std::isnan(filt)) filt = raw;
+      else filt += (raw - filt) * 0.05f;
+      return filt;
 
 
   # ----------------------------------------------------------
@@ -1131,7 +1179,14 @@ sensor:
       float ax = id(accel_x).state;
       float az = id(accel_z).state;
 
-      return atan2(-ax, az) * 180.0f / M_PI - id(offset_y);
+      float raw = atan2(-ax, az) * 180.0f / M_PI - id(offset_y);
+      // Motor läuft -> Vibrationen glätten (gleitender Mittelwert, ~1 s),
+      // Motor aus -> sofort, ohne Verzögerung
+      static float filt = NAN;
+      bool engine_on = id(elm_ready) && id(last_rpm) > 0.0f;
+      if (!engine_on || std::isnan(filt)) filt = raw;
+      else filt += (raw - filt) * 0.05f;
+      return filt;
 
 
   # ----------------------------------------------------------
@@ -1470,6 +1525,18 @@ sensor:
     state_class: measurement
     accuracy_decimals: 1
     update_interval: never
+    filters:
+      - delta: 0.1             # nur bei Änderung an Home Assistant
+  - platform: template
+    name: "Startspannung"
+    device_id: dev_obd
+    id: obd_crank_v
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    icon: mdi:car-battery
+    accuracy_decimals: 1
+    update_interval: never
   - platform: template
     name: "AdBlue Füllstand"
     device_id: dev_obd
@@ -1538,15 +1605,6 @@ sensor:
     accuracy_decimals: 0
     update_interval: never
   - platform: template
-    name: "Öltemperatur"
-    device_id: dev_obd
-    id: obd_oil
-    unit_of_measurement: "°C"
-    device_class: temperature
-    state_class: measurement
-    accuracy_decimals: 0
-    update_interval: never
-  - platform: template
     name: "Luftdruck"
     device_id: dev_obd
     id: obd_baro
@@ -1603,6 +1661,8 @@ sensor:
     entity_category: diagnostic
     accuracy_decimals: 1
     update_interval: never
+    filters:
+      - delta: 0.1
   - platform: template
     name: "Motorlast"
     device_id: dev_obd
@@ -2241,7 +2301,7 @@ interval:
 
   # Normalbetrieb: alle 3 s Drehzahl, Tempo, Kühlmittel, Verbrauch, Spannung.
   # Jeder 10. Zyklus (~30 s) zusätzlich AdBlue, AdBlue-Sensordaten, Dieseltank,
-  # Außentemperatur, Öltemperatur, Luftdruck, Rußpartikelfilter, km-Zähler.
+  # Außentemperatur, Luftdruck, Rußpartikelfilter, km-Zähler.
   - interval: 3s
     then:
       - if:
@@ -2279,7 +2339,6 @@ interval:
                   - script.execute: { id: send_cmd, cmd: "019B" }
                   - script.execute: { id: send_cmd, cmd: "012F" }
                   - script.execute: { id: send_cmd, cmd: "0146" }
-                  - script.execute: { id: send_cmd, cmd: "015C" }
                   - script.execute: { id: send_cmd, cmd: "0133" }
                   - script.execute: { id: send_cmd, cmd: "018B" }
                   - script.execute: { id: send_cmd, cmd: "017A" }
@@ -2288,12 +2347,23 @@ interval:
                   - script.execute: { id: send_cmd, cmd: "0131" }
                   - script.execute: { id: send_cmd, cmd: "ATAR" }
 
-  # Sparmodus: Spannung alle 15 s (belastet den CAN-Bus nicht)
-  - interval: 15s
+  # Motor steht: Adapterspannung jede Sekunde (ATRV misst im Adapter,
+  # belastet den CAN-Bus nicht) – für Bordspannung und Startspannung
+  - interval: 1s
     then:
       - if:
           condition:
             lambda: 'return id(elm_ready) && !id(ecu_awake) && !id(diag_mode) && !id(send_cmd)->is_running();'
+          then:
+            - script.execute: { id: send_cmd, cmd: "ATRV" }
+
+  # Zündung an, Motor aus: alle 0,5 s, damit der Einbruch beim Anlassen
+  # sicher erfasst wird
+  - interval: 500ms
+    then:
+      - if:
+          condition:
+            lambda: 'return id(elm_ready) && id(ecu_awake) && id(last_rpm) == 0.0f && !id(diag_mode) && !id(send_cmd)->is_running();'
           then:
             - script.execute: { id: send_cmd, cmd: "ATRV" }
 
