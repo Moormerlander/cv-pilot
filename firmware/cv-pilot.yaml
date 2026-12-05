@@ -1,5 +1,5 @@
 # =================================================================
-# CV-Pilot (CamperVan-Pilot) – Version 0.2.7
+# CV-Pilot (CamperVan-Pilot) – Version 0.2.8
 #
 # -----------------------------------------------------------------
 # BENÖTIGTE HARDWARE
@@ -40,6 +40,20 @@
 #    Libelle einbauen ("Quereinbau"), danach kalibrieren
 #
 # -----------------------------------------------------------------
+#
+# Änderungen 0.2.8 gegenüber 0.2.7:
+#  - Bordspannung kommt jetzt aus dem Motorsteuergerät (PID 0142) statt
+#    vom Adapter (ATRV) – der Adapter misst beim Ducato rund 1–1,3 V zu
+#    wenig. Im Sparmodus (Steuergerät schläft) wird der Adapterwert mit
+#    der zuletzt gelernten Abweichung korrigiert. Neuer Diagnose-Sensor
+#    "Bordspannung Adapter" mit dem Rohwert zum Vergleich.
+#  - Neu: "Motorkontrollleuchte", "Anzahl Fehlercodes" (PID 0101),
+#    "Fehlercodes" als Text (Mode 03, z. B. "P2002, P0401") und Button
+#    "Fehlercodes lesen"
+#  - Neu: "Motorlast" (0104), "Ladedruck" (010B minus Luftdruck),
+#    "Ansauglufttemperatur" (010F), "Laufzeit seit Motorstart" (011F)
+#  - Behoben: direkt nach PID-Scan/Diagnose wurde eine normale Abfrage-
+#    runde noch als Diagnose behandelt und ging verloren
 #
 # Änderungen 0.2.7 gegenüber 0.2.6:
 #  - Fehler behoben: Neuere ESPHome-Versionen verlangen bei jedem
@@ -209,7 +223,7 @@ esphome:
   comment: "CamperVan-Pilot: Libelle (MPU6050/SH1106), Kompass (MMC5603), OBD BLE"
   project:
     name: "holger.cv-pilot"
-    version: "0.2.7"
+    version: "0.2.8"
 
   # Unter-Geräte in Home Assistant
   #   relation: child = Teil dieses ESP (Sensor steckt im Gehäuse)
@@ -488,6 +502,22 @@ globals:
   - id: adapter_name
     type: std::string
     restore_value: no
+  - id: atrv_offset          # 0142 minus ATRV, gelernt bei laufendem Motor
+    type: float
+    restore_value: yes
+    initial_value: "0"
+  - id: v42_last             # letzte Steuergerätespannung (0142)
+    type: float
+    restore_value: no
+    initial_value: "0"
+  - id: v42_ms               # Zeitpunkt der letzten 0142-Antwort
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: dtc_count            # Anzahl Fehlercodes laut 0101
+    type: int
+    restore_value: no
+    initial_value: "0"
   - id: search_active        # "neu suchen" gedrückt (überstimmt fallback_mac)
     type: bool
     restore_value: no
@@ -703,10 +733,20 @@ script:
             const std::string &lc = id(last_cmd);
 
             if (s.back() == 'V' && s.size() <= 6) {
-              // ---- Bordspannung (ATRV) ----
-              float v = strtof(s.c_str(), nullptr);
-              id(obd_voltage).publish_state(v);
+              // ---- Spannung vom Adapter (ATRV) ----
+              // Der Adapter misst ungenau (beim Ducato ~1-1,3 V zu wenig).
+              // Liegt eine frische Steuergerätespannung (0142) vor, wird
+              // die Abweichung gelernt; sonst wird ATRV damit korrigiert.
+              float raw_v = strtof(s.c_str(), nullptr);
+              id(obd_voltage_adapter).publish_state(raw_v);
               routine = true;
+              if (id(v42_ms) != 0 && millis() - id(v42_ms) < 15000) {
+                float off = id(v42_last) - raw_v;
+                if (fabsf(off) < 3.0f) id(atrv_offset) = off;
+              } else {
+                id(obd_voltage).publish_state(raw_v + id(atrv_offset));
+              }
+              float v = raw_v + id(atrv_offset);
               if (!id(ecu_awake) && v >= 13.0f) {
                 id(ecu_awake) = true;
                 id(nodata_count) = 0;
@@ -727,6 +767,9 @@ script:
                        s.find("CANERROR") != std::string::npos ||
                        s.find("BUSINIT") != std::string::npos) {
               routine = true;
+              if (lc == "03") {
+                id(obd_dtc_text).publish_state("keine");
+              }
               bool core = (lc == "010C" || lc == "010D" || lc == "0105" || lc == "0100");
               if (core) {
                 id(nodata_count)++;
@@ -737,6 +780,40 @@ script:
               } else {
                 ESP_LOGD("obd", "%s: keine Daten (evtl. nicht unterstützt)", lc.c_str());
               }
+            } else if (lc == "03" && s.find("43") != std::string::npos) {
+              // ---- Fehlercodes (Mode 03): "43" + Anzahl + je 2 Byte ----
+              // Antworten mehrerer Steuergeräte kommen als eigene Zeilen;
+              // eine lange Antwort (ISO-TP, Zeilen "0:", "1:") ist bereits
+              // in s zusammengesetzt.
+              std::vector<std::string> parts;
+              bool isotp = false;
+              for (auto &t : toks) if (t.size() >= 2 && t[1] == ':') isotp = true;
+              if (isotp) {
+                parts.push_back(s.substr(s.find("43")));
+              } else {
+                for (auto &t : toks) if (t.size() >= 4 && t.compare(0, 2, "43") == 0) parts.push_back(t);
+              }
+              static const char DTC_LETTER[] = {'P', 'C', 'B', 'U'};
+              std::string list;
+              for (auto &m : parts) {
+                if (m.size() < 4) continue;
+                int n = (int) strtol(m.substr(2, 2).c_str(), nullptr, 16);
+                for (int i = 0; i < n; i++) {
+                  size_t pos = 4 + i * 4;
+                  if (m.size() < pos + 4) break;
+                  int b1 = (int) strtol(m.substr(pos, 2).c_str(), nullptr, 16);
+                  int b2 = (int) strtol(m.substr(pos + 2, 2).c_str(), nullptr, 16);
+                  if (b1 == 0 && b2 == 0) continue;
+                  char code[8];
+                  snprintf(code, sizeof(code), "%c%d%X%02X", DTC_LETTER[(b1 >> 6) & 3], (b1 >> 4) & 3, b1 & 0x0F, b2);
+                  if (list.find(code) != std::string::npos) continue;   // doppelt gemeldet
+                  if (!list.empty()) list += ", ";
+                  list += code;
+                }
+              }
+              id(obd_dtc_text).publish_state(list.empty() ? "keine" : list);
+              ESP_LOGI("obd", "Fehlercodes: %s", list.empty() ? "keine" : list.c_str());
+              ecu_answer = true; routine = true;
             } else {
               // ---- OBD-Antwort: "41" + PID + Daten ----
               size_t p = s.find("41");
@@ -882,6 +959,56 @@ script:
                 id(obd_dist_clr).publish_state(km);
                 if (id(odo_km) > 0) id(obd_odo).publish_state(id(odo_km));
                 id(obd_trip).publish_state(id(trip_km));
+                ecu_answer = true; routine = true;
+              } else if (pid == "42" && need(2)) {
+                // ---- Spannung am Steuergerät: (A*256+B)/1000 V ----
+                float v = (hb(p + 4) * 256 + hb(p + 6)) / 1000.0f;
+                if (v > 5.0f && v < 20.0f) {
+                  id(v42_last) = v;
+                  id(v42_ms) = millis();
+                  id(obd_voltage).publish_state(v);
+                } else {
+                  ESP_LOGW("obd", "0142 %.2f V unplausibel – verworfen", v);
+                }
+                ecu_answer = true; routine = true;
+              } else if (pid == "01" && need(4)) {
+                // ---- Motorkontrollleuchte + Anzahl Fehlercodes ----
+                // A: Bit 7 = MIL, Bit 0-6 = Anzahl; mehrere Steuergeräte
+                // antworten -> zusammenzählen
+                bool mil = false;
+                int n = 0;
+                for (auto &t : toks) {
+                  if (t.size() >= 6 && t.compare(0, 4, "4101") == 0) {
+                    int a = (int) strtol(t.substr(4, 2).c_str(), nullptr, 16);
+                    if (a & 0x80) mil = true;
+                    n += a & 0x7F;
+                  }
+                }
+                id(dtc_count) = n;
+                id(obd_mil).publish_state(mil);
+                id(obd_dtc_count).publish_state(n);
+                if (n == 0) id(obd_dtc_text).publish_state("keine");
+                ecu_answer = true; routine = true;
+              } else if (pid == "04" && need(1)) {
+                // ---- Motorlast: A * 100 / 255 % ----
+                id(obd_load).publish_state(hb(p + 4) * 100.0f / 255.0f);
+                ecu_answer = true; routine = true;
+              } else if (pid == "0B" && need(1)) {
+                // ---- Saugrohrdruck A kPa -> Ladedruck = Saugrohr - Luftdruck ----
+                float map_hpa = hb(p + 4) * 10.0f;
+                float baro = (id(obd_baro).has_state() && !std::isnan(id(obd_baro).state))
+                             ? id(obd_baro).state : 1013.0f;
+                id(obd_boost).publish_state(map_hpa - baro);
+                ecu_answer = true; routine = true;
+              } else if (pid == "0F" && need(1)) {
+                // ---- Ansauglufttemperatur: A - 40 ----
+                int a = hb(p + 4);
+                if (a == 0xFF) id(obd_iat).publish_state(NAN);
+                else id(obd_iat).publish_state(a - 40);
+                ecu_answer = true; routine = true;
+              } else if (pid == "1F" && need(2)) {
+                // ---- Laufzeit seit Motorstart: A*256+B Sekunden ----
+                id(obd_runtime).publish_state((hb(p + 4) * 256 + hb(p + 6)) / 60.0f);
                 ecu_answer = true; routine = true;
               } else if (pid == "7A" && need(3)) {
                 // ---- DPF Differenzdruck: A = gültige Felder, B-C = Δp (vorzeichenbehaftet,
@@ -1467,6 +1594,61 @@ sensor:
     accuracy_decimals: 0
     update_interval: never
   - platform: template
+    name: "Bordspannung Adapter"
+    device_id: dev_obd
+    id: obd_voltage_adapter
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: never
+  - platform: template
+    name: "Motorlast"
+    device_id: dev_obd
+    id: obd_load
+    unit_of_measurement: "%"
+    icon: mdi:engine
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "Ladedruck"
+    device_id: dev_obd
+    id: obd_boost
+    unit_of_measurement: "mbar"
+    icon: mdi:turbine
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "Ansauglufttemperatur"
+    device_id: dev_obd
+    id: obd_iat
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "Laufzeit seit Motorstart"
+    device_id: dev_obd
+    id: obd_runtime
+    unit_of_measurement: "min"
+    device_class: duration
+    state_class: measurement
+    icon: mdi:timer-outline
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "Anzahl Fehlercodes"
+    device_id: dev_obd
+    id: obd_dtc_count
+    icon: mdi:alert-circle-outline
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
     name: "Strecke seit Fehlerspeicher-Löschen"
     device_id: dev_obd
     id: obd_dist_clr
@@ -1656,6 +1838,12 @@ text_sensor:
     icon: mdi:console
 
   - platform: template
+    name: "Fehlercodes"
+    device_id: dev_obd
+    id: obd_dtc_text
+    icon: mdi:car-wrench
+
+  - platform: template
     name: "OBD-Adapter"
     device_id: dev_obd
     id: adapter_info
@@ -1706,6 +1894,13 @@ binary_sensor:
     name: "Motorsteuergerät aktiv"
     device_id: dev_obd
     lambda: 'return id(ecu_awake);'
+
+  - platform: template
+    name: "Motorkontrollleuchte"
+    device_id: dev_obd
+    id: obd_mil
+    device_class: problem
+    icon: mdi:engine-outline
 
   - platform: template
     name: "DPF Regeneration"
@@ -2051,13 +2246,15 @@ interval:
     then:
       - if:
           condition:
-            lambda: 'return id(elm_ready) && id(ecu_awake) && !id(send_cmd)->is_running();'
+            lambda: 'return id(elm_ready) && id(ecu_awake) && !id(diag_mode) && !id(send_cmd)->is_running();'
           then:
             - script.execute: { id: send_cmd, cmd: "010C" }
             - script.execute: { id: send_cmd, cmd: "010D" }
             - script.execute: { id: send_cmd, cmd: "0105" }
             - script.execute: { id: send_cmd, cmd: "019D" }
-            - script.execute: { id: send_cmd, cmd: "ATRV" }
+            - script.execute: { id: send_cmd, cmd: "0142" }    # Bordspannung (Steuergerät)
+            - script.execute: { id: send_cmd, cmd: "0104" }    # Motorlast
+            - script.execute: { id: send_cmd, cmd: "010B" }    # Ladedruck
             - if:
                 condition:
                   lambda: 'return (id(cycle_n)++ % 10) == 0;'
@@ -2070,6 +2267,15 @@ interval:
                         - script.execute: { id: send_cmd, cmd: "ATSH${adblue_hdr}" }
                         - script.execute: { id: send_cmd, cmd: "0185" }
                         - script.execute: { id: send_cmd, cmd: "ATSH${default_hdr}" }
+                  - script.execute: { id: send_cmd, cmd: "ATRV" }   # Adapter-Spannung (Vergleich/Korrektur)
+                  - script.execute: { id: send_cmd, cmd: "010F" }   # Ansauglufttemperatur
+                  - script.execute: { id: send_cmd, cmd: "011F" }   # Laufzeit seit Motorstart
+                  - script.execute: { id: send_cmd, cmd: "0101" }   # MIL + Anzahl Fehlercodes
+                  - if:
+                      condition:
+                        lambda: 'return id(dtc_count) > 0;'
+                      then:
+                        - script.execute: { id: send_cmd, cmd: "03" }   # Fehlercodes lesen
                   - script.execute: { id: send_cmd, cmd: "019B" }
                   - script.execute: { id: send_cmd, cmd: "012F" }
                   - script.execute: { id: send_cmd, cmd: "0146" }
@@ -2087,7 +2293,7 @@ interval:
     then:
       - if:
           condition:
-            lambda: 'return id(elm_ready) && !id(ecu_awake) && !id(send_cmd)->is_running();'
+            lambda: 'return id(elm_ready) && !id(ecu_awake) && !id(diag_mode) && !id(send_cmd)->is_running();'
           then:
             - script.execute: { id: send_cmd, cmd: "ATRV" }
 
@@ -2096,7 +2302,7 @@ interval:
     then:
       - if:
           condition:
-            lambda: 'return id(elm_ready) && !id(ecu_awake) && !id(send_cmd)->is_running();'
+            lambda: 'return id(elm_ready) && !id(ecu_awake) && !id(diag_mode) && !id(send_cmd)->is_running();'
           then:
             - script.execute: { id: send_cmd, cmd: "0100" }
 
@@ -2394,6 +2600,14 @@ button:
           id(vgate)->set_address(0);
           id(adapter_info).publish_state("Suche läuft …");
           ESP_LOGI("adapter", "Gespeicherter Adapter gelöscht – suche neu");
+
+  - platform: template
+    name: "Fehlercodes lesen"
+    device_id: dev_obd
+    icon: mdi:car-wrench
+    on_press:
+      - script.execute: { id: send_cmd, cmd: "0101" }
+      - script.execute: { id: send_cmd, cmd: "03" }
 
   - platform: template
     name: "Vgate ATZ senden"

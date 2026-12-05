@@ -10,7 +10,7 @@ in einem kleinen Gehäuse aus dem 3D-Drucker mit 0,91"-OLED.
 |---|---|
 | 📐 **Libelle** | MPU6050 – Neigung horizontal/vertikal, Dosenlibelle auf dem Display, Kalibrieren per Knopf in Home Assistant |
 | 🧭 **Kompass** | MMC5603 – Fahrtrichtung, Markisenrichtung (Markise rechts = Fahrtrichtung + 90°), wie die Sonne zur Markise steht (aus `sun.sun`) |
-| ⛽ **OBD2** | ELM327-Adapter mit Bluetooth LE (z. B. Vgate iCar Pro BLE) – Drehzahl, Tempo, Kühlmittel-/Öl-/Außentemperatur, Bordspannung, Diesel, AdBlue, Verbrauch, Partikelfilter, Kilometer |
+| ⛽ **OBD2** | ELM327-Adapter mit Bluetooth LE (z. B. Vgate iCar Pro BLE) – Drehzahl, Tempo, Motorlast, Ladedruck, Temperaturen, Bordspannung, Diesel, AdBlue, Verbrauch, Partikelfilter, Kilometer, **Motorkontrollleuchte und Fehlercodes** |
 | 🖥️ **Display** | SSD1306 0,91" 128×32 (4 Seiten im Wechsel) oder SH1106 1,3" 128×64 (Übersicht) |
 | 🏠 **Home Assistant** | alle Werte als Entitäten, aufgeteilt in die Unter-Geräte *Libelle*, *Kompass* und *OBD2* |
 
@@ -23,7 +23,7 @@ die OBD-Abfragen sind auf den Ducato abgestimmt (Header für AdBlue und Kilomete
 
 ```
 firmware/
-  cv-pilot.yaml               ESPHome-Konfiguration (Version 0.2.7)
+  cv-pilot.yaml               ESPHome-Konfiguration (Version 0.2.8)
   secrets.yaml.example        Vorlage für WLAN-Zugangsdaten
 gehaeuse/
   cv-pilot-gehaeuse-ssd1306.scad   Gehäuse für 0,91"-Display + Halterung (Version 2.2)
@@ -113,7 +113,11 @@ Das Gerät **CV-Pilot** erscheint mit drei Unter-Geräten:
 
 - **Libelle** – Horizontal, Vertikal, Status, Kalibrieren, Simulation, MPU6050 erreichbar
 - **Kompass** – Fahrt- und Markisenrichtung (Grad und Himmelsrichtung), Sonne zur Markise, Drehung zur Sonne, Nordkorrektur, Status, MMC5603 erreichbar
-- **OBD2** – alle Fahrzeugwerte, Vgate-Verbindung, Motorsteuergerät aktiv, Partikelfilter-Regeneration, Kilometerstand setzen, Diagnose (eigener OBD-Befehl, PID-Scan)
+- **OBD2** – alle Fahrzeugwerte, Motorkontrollleuchte, Anzahl und Text der Fehlercodes (z. B. „P2002“), Vgate-Verbindung, Motorsteuergerät aktiv, Partikelfilter-Regeneration, Kilometerstand setzen, Diagnose (eigener OBD-Befehl, PID-Scan)
+
+![Entitäten](docs/bilder/cv-pilot-entitaeten.png)
+
+Die Bordspannung kommt aus dem Motorsteuergerät (PID `0142`), weil viele OBD-Adapter mit `ATRV` deutlich daneben liegen. Der Adapterwert steht zum Vergleich als Diagnose-Entität „Bordspannung Adapter“ bereit; im Sparmodus wird er automatisch um die gelernte Abweichung korrigiert.
 
 ### Einrichten im Fahrzeug
 
@@ -125,7 +129,7 @@ Das Gerät **CV-Pilot** erscheint mit drei Unter-Geräten:
 
 | Teil | Version |
 |---|---|
-| Firmware `cv-pilot.yaml` | 0.2.7 |
+| Firmware `cv-pilot.yaml` | 0.2.8 |
 | Gehäuse 0,91" | 2.2 |
 | Gehäuse 1,3" | 1.8 |
 
@@ -135,3 +139,9 @@ Die vollständigen Änderungslisten stehen jeweils am Anfang der Dateien.
 
 CV-Pilot fasst drei frühere ESPHome-Projekte auf einem ESP32 zusammen:
 die digitale Libelle *CaLi*, den *Wohnmobil-Kompass* und *Ducato OBD BLE*.
+
+## Lizenz
+
+CV-Pilot steht unter der **GNU General Public License v3.0** (siehe [LICENSE](LICENSE)).
+Du darfst Firmware und Gehäuse nutzen, nachbauen, verändern und weitergeben – auch veränderte Versionen
+müssen dann wieder unter der GPL-3.0 mit Quelltext veröffentlicht werden.
