@@ -23,7 +23,7 @@ die OBD-Abfragen sind auf den Ducato abgestimmt (Header für AdBlue und Kilomete
 
 ```
 firmware/
-  cv-pilot.yaml               ESPHome-Konfiguration (Version 0.2.13)
+  cv-pilot.yaml               ESPHome-Konfiguration (Version 0.2.14)
   secrets.yaml.example        Vorlage für WLAN-Zugangsdaten
 gehaeuse/
   cv-pilot-gehaeuse-ssd1306.scad   Gehäuse für 0,91"-Display + Halterung (Version 2.2)
@@ -130,7 +130,7 @@ Die Bordspannung kommt aus dem Motorsteuergerät (PID `0142`), weil viele OBD-Ad
 
 | Teil | Version |
 |---|---|
-| Firmware `cv-pilot.yaml` | 0.2.13 |
+| Firmware `cv-pilot.yaml` | 0.2.14 |
 | Gehäuse 0,91" | 2.2 |
 | Gehäuse 1,3" | 1.8 |
 

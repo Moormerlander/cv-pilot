@@ -1,5 +1,5 @@
 # =================================================================
-# CV-Pilot (CamperVan-Pilot) – Version 0.2.13
+# CV-Pilot (CamperVan-Pilot) – Version 0.2.14
 #
 # -----------------------------------------------------------------
 # BENÖTIGTE HARDWARE
@@ -40,6 +40,11 @@
 #    Libelle einbauen ("Quereinbau"), danach kalibrieren
 #
 # -----------------------------------------------------------------
+#
+# Änderungen 0.2.14 gegenüber 0.2.13:
+#  - Neu: Binärsensor "Motor läuft" (Drehzahl > 0 bei verbundenem
+#    Adapter) – anders als "Motorsteuergerät aktiv", das auch bei
+#    Zündung an und Motor aus an ist
 #
 # Änderungen 0.2.13 gegenüber 0.2.12:
 #  - Neu: "Diesel im Tank" und "AdBlue im Tank" in Litern, berechnet aus
@@ -266,7 +271,7 @@ esphome:
   comment: "CamperVan-Pilot: Libelle (MPU6050/SH1106), Kompass (MMC5603), OBD BLE"
   project:
     name: "holger.cv-pilot"
-    version: "0.2.13"
+    version: "0.2.14"
 
   # Unter-Geräte in Home Assistant
   #   relation: child = Teil dieses ESP (Sensor steckt im Gehäuse)
@@ -2087,6 +2092,14 @@ binary_sensor:
           format: "MMC5603 (0x30) antwortet nicht – Verkabelung prüfen"
 
   # ---- OBD ----
+  - platform: template
+    name: "Motor läuft"
+    device_id: dev_obd
+    id: obd_engine_running
+    device_class: running
+    icon: mdi:engine
+    lambda: 'return id(elm_ready) && id(last_rpm) > 0.0f;'
+
   - platform: template
     name: "Motorsteuergerät aktiv"
     device_id: dev_obd
