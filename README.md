@@ -23,7 +23,7 @@ die OBD-Abfragen sind auf den Ducato abgestimmt (Header für AdBlue und Kilomete
 
 ```
 firmware/
-  cv-pilot.yaml               ESPHome-Konfiguration (Version 0.2.10)
+  cv-pilot.yaml               ESPHome-Konfiguration (Version 0.2.13)
   secrets.yaml.example        Vorlage für WLAN-Zugangsdaten
 gehaeuse/
   cv-pilot-gehaeuse-ssd1306.scad   Gehäuse für 0,91"-Display + Halterung (Version 2.2)
@@ -124,12 +124,13 @@ Die Bordspannung kommt aus dem Motorsteuergerät (PID `0142`), weil viele OBD-Ad
 1. **Libelle kalibrieren**, wenn das Fahrzeug wirklich waagerecht steht (vorher mit einer Wasserwaage prüfen).
 2. **Kompass-Nordkorrektur** einstellen: Fahrtrichtung mit einer bekannten Richtung vergleichen, Differenz unter „Kompass Nordkorrektur“ eintragen.
 3. **Kilometerstand** einmal unter „Kilometerstand setzen“ eintragen – danach zählt der ESP aus PID `0131` weiter.
+4. **Tankgrößen** unter „Tankgröße Diesel“ und „Tankgröße AdBlue“ eintragen (Standard 90 l / 19 l, Fiat Ducato mit großem Tank). Daraus werden Liter im Tank und die Reichweite berechnet; der Durchschnittsverbrauch lernt sich während der Fahrt selbst.
 
 ## Versionen
 
 | Teil | Version |
 |---|---|
-| Firmware `cv-pilot.yaml` | 0.2.10 |
+| Firmware `cv-pilot.yaml` | 0.2.13 |
 | Gehäuse 0,91" | 2.2 |
 | Gehäuse 1,3" | 1.8 |
 

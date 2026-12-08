@@ -1,5 +1,5 @@
 # =================================================================
-# CV-Pilot (CamperVan-Pilot) – Version 0.2.10
+# CV-Pilot (CamperVan-Pilot) – Version 0.2.13
 #
 # -----------------------------------------------------------------
 # BENÖTIGTE HARDWARE
@@ -40,6 +40,30 @@
 #    Libelle einbauen ("Quereinbau"), danach kalibrieren
 #
 # -----------------------------------------------------------------
+#
+# Änderungen 0.2.13 gegenüber 0.2.12:
+#  - Neu: "Diesel im Tank" und "AdBlue im Tank" in Litern, berechnet aus
+#    dem Füllstand in % und den neuen Einstellungen "Tankgröße Diesel"
+#    (Standard 90 l) und "Tankgröße AdBlue" (Standard 19 l)
+#  - Neu: "Durchschnittsverbrauch" (l/100 km) – wird während der Fahrt
+#    aus Verbrauch (019D) und Geschwindigkeit gelernt (je 10 km ein neuer
+#    Messabschnitt, gleitend gemittelt, bleibt nach Neustart erhalten)
+#  - Neu: "Reichweite Diesel" (km) = Diesel im Tank / Durchschnittsverbrauch
+#
+# Änderungen 0.2.12 gegenüber 0.2.11:
+#  - Tageskilometer/Kilometerstand: Der km-Zähler (PID 0131) wird jetzt
+#    gezielt nur beim Motorsteuergerät 10 abgefragt (Header DA10F1) statt
+#    über einen Empfangsfilter (ATCRA), den manche Adapter ignorieren.
+#    Antworten zwei Steuergeräte mit unterschiedlichen Zählerständen,
+#    kann sonst bei jedem Wechsel die Differenz doppelt gezählt werden.
+#  - Zusätzliche Plausibilitätsprüfung: zwischen zwei Abfragen (~30 s)
+#    werden höchstens 5 km gezählt; größere Sprünge werden verworfen und
+#    im Log gemeldet
+#
+# Änderungen 0.2.11 gegenüber 0.2.10:
+#  - "Geschwindigkeit OBD" zeigt jetzt wie der Tacho an: echter OBD-Wert
+#    plus "Tacho-Ausgleich" (neue Zahleneingabe, Standard 4 km/h, im Stand
+#    bleibt 0). Verbrauch pro 100 km rechnet weiter mit dem echten Wert
 #
 # Änderungen 0.2.10 gegenüber 0.2.9:
 #  - Entität "Öltemperatur" ganz entfernt (der Ducato liefert über PID
@@ -224,8 +248,9 @@ substitutions:
   adblue_hdr: "DA01F1"
   # Standard-Header für alle anderen Abfragen (funktional, alle Steuergeräte)
   default_hdr: "DB33F1"
-  # Empfangsfilter für den km-Zähler 0131: nur Antworten von Steuergerät 10
-  engine_rx: "18DAF110"
+  # Header für den km-Zähler 0131: physisch an Motorsteuergerät 10
+  # (sonst antworten mehrere Steuergeräte mit unterschiedlichen Werten)
+  engine_hdr: "DA10F1"
   # Bekannter Adapter (Vgate iCar Pro). Für reine automatische Suche auf
   # "00:00:00:00:00:00" setzen.
   fallback_mac: "D2:E0:2F:8D:5B:5C"
@@ -241,7 +266,7 @@ esphome:
   comment: "CamperVan-Pilot: Libelle (MPU6050/SH1106), Kompass (MMC5603), OBD BLE"
   project:
     name: "holger.cv-pilot"
-    version: "0.2.10"
+    version: "0.2.13"
 
   # Unter-Geräte in Home Assistant
   #   relation: child = Teil dieses ESP (Sensor steckt im Gehäuse)
@@ -505,6 +530,10 @@ globals:
     type: float
     restore_value: yes
     initial_value: "0"
+  - id: odo31_ms             # Zeitpunkt der letzten 0131-Antwort
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
   - id: odo_last31           # letzter Wert von 0131 (-1 = noch keiner)
     type: int
     restore_value: yes
@@ -529,6 +558,22 @@ globals:
     restore_value: no
     initial_value: "0"
   - id: v42_ms               # Zeitpunkt der letzten 0142-Antwort
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: avg_l100             # gelernter Durchschnittsverbrauch l/100 km
+    type: float
+    restore_value: yes
+    initial_value: "11.0"
+  - id: avg_fuel_acc         # Kraftstoff im laufenden 10-km-Abschnitt (l)
+    type: float
+    restore_value: no
+    initial_value: "0"
+  - id: avg_dist_acc         # Strecke im laufenden Abschnitt (km)
+    type: float
+    restore_value: no
+    initial_value: "0"
+  - id: avg_ms               # Zeitpunkt der letzten 019D-Auswertung
     type: uint32_t
     restore_value: no
     initial_value: "0"
@@ -604,6 +649,23 @@ ble_client:
 # ============================================================
 
 script:
+  # Liter im Tank und Reichweite aus Füllstand (%) und Tankgröße
+  - id: publish_tank_liters
+    mode: queued
+    then:
+      - lambda: |-
+          float vd = id(tank_diesel).has_state() ? id(tank_diesel).state : 90.0f;
+          float va = id(tank_adblue).has_state() ? id(tank_adblue).state : 19.0f;
+          if (id(obd_fuel_level).has_state() && !std::isnan(id(obd_fuel_level).state)) {
+            float l = id(obd_fuel_level).state / 100.0f * vd;
+            id(obd_fuel_l).publish_state(l);
+            if (id(avg_l100) > 0.0f) id(obd_range).publish_state(l / id(avg_l100) * 100.0f);
+          }
+          if (id(obd_adblue).has_state() && !std::isnan(id(obd_adblue).state)) {
+            id(obd_def_l).publish_state(id(obd_adblue).state / 100.0f * va);
+          }
+          id(obd_avg_l100).publish_state(id(avg_l100));
+
   - id: send_cmd
     mode: queued
     max_runs: 25
@@ -880,8 +942,10 @@ script:
                 ecu_answer = true; routine = true;
               } else if (pid == "0D" && need(1)) {
                 float sp = hb(p + 4);
-                id(last_speed) = sp;
-                id(obd_speed).publish_state(sp);
+                id(last_speed) = sp;                       // echter Wert (Verbrauch)
+                // Anzeige wie der Tacho: + Tacho-Ausgleich, im Stand 0
+                float off = id(speedo_offset).has_state() ? id(speedo_offset).state : 4.0f;
+                id(obd_speed).publish_state(sp > 0.0f ? sp + off : 0.0f);
                 ecu_answer = true; routine = true;
               } else if (pid == "05" && need(1)) {
                 int a = hb(p + 4);
@@ -915,6 +979,7 @@ script:
                   int f = hb(p + 14);
                   if (a & 0x04) {
                     id(obd_adblue).publish_state(f * 100.0f / 255.0f);
+                    id(publish_tank_liters).execute();
                     ESP_LOGI("obd", "0185 %s -> AdBlue %.1f %%",
                              s.substr(p + 4, 20).c_str(), f * 100.0f / 255.0f);
                   } else {
@@ -929,6 +994,29 @@ script:
                 id(obd_fuel_rate).publish_state(lph);
                 if (id(last_speed) >= 5.0f) {
                   id(obd_fuel_100).publish_state(lph / id(last_speed) * 100.0f);
+                }
+                // Durchschnittsverbrauch lernen: Kraftstoff und Strecke
+                // aufsummieren (nur bei Fahrt, Lücken > 10 s auslassen)
+                {
+                  uint32_t now = millis();
+                  float dt = (id(avg_ms) == 0) ? 0.0f : (now - id(avg_ms)) / 1000.0f;
+                  id(avg_ms) = now;
+                  if (dt > 0.0f && dt < 10.0f && id(last_rpm) > 0.0f) {
+                    id(avg_fuel_acc) += lph * dt / 3600.0f;
+                    id(avg_dist_acc) += id(last_speed) * dt / 3600.0f;
+                    if (id(avg_dist_acc) >= 10.0f) {
+                      float seg = id(avg_fuel_acc) / id(avg_dist_acc) * 100.0f;
+                      if (seg > 3.0f && seg < 40.0f) {
+                        id(avg_l100) = id(avg_l100) * 0.8f + seg * 0.2f;
+                        id(obd_avg_l100).publish_state(id(avg_l100));
+                        ESP_LOGI("obd", "Abschnitt %.1f km: %.1f l/100 km -> Durchschnitt %.1f",
+                                 id(avg_dist_acc), seg, id(avg_l100));
+                        id(publish_tank_liters).execute();
+                      }
+                      id(avg_fuel_acc) = 0;
+                      id(avg_dist_acc) = 0;
+                    }
+                  }
                 }
                 ESP_LOGD("obd", "019D %s -> %.2f g/s = %.2f l/h",
                          s.substr(p + 4, 8).c_str(), gps, lph);
@@ -947,6 +1035,7 @@ script:
                 // ---- Dieseltank: A * 100 / 255 % ----
                 int a = hb(p + 4);
                 id(obd_fuel_level).publish_state(a * 100.0f / 255.0f);
+                id(publish_tank_liters).execute();
                 ESP_LOGI("obd", "012F -> Dieseltank %.1f %%", a * 100.0f / 255.0f);
                 ecu_answer = true; routine = true;
               } else if (pid == "46" && need(1)) {
@@ -981,14 +1070,23 @@ script:
               } else if (pid == "31" && need(2)) {
                 // ---- km seit Fehlerspeicher-Löschen: A*256+B km -> Kilometerstand ----
                 if (s.find("4131", p + 4) != std::string::npos)
-                  ESP_LOGW("obd", "0131: mehrere Antworten (Filter greift nicht?) – nehme die erste");
+                  ESP_LOGW("obd", "0131: mehrere Antworten – nehme die erste");
                 int km = hb(p + 4) * 256 + hb(p + 6);
                 int last = id(odo_last31);
+                // Abfrage läuft laufend (letzte Antwort < 2 min) -> zwischen zwei
+                // Abfragen (~30 s) sind höchstens 5 km möglich; sonst (z. B. nach
+                // Neustart oder langer Pause) größere Sprünge zulassen
+                bool recent = id(odo31_ms) != 0 && millis() - id(odo31_ms) < 120000;
+                int max_d = recent ? 5 : 5000;
+                id(odo31_ms) = millis();
                 if (last >= 0) {
                   int d = km - last;
-                  if (d > 0 && d <= 5000) {
+                  if (d > 0 && d <= max_d) {
                     id(odo_km) += d;
                     id(trip_km) += d;
+                  } else if (d > max_d && d <= 5000) {
+                    ESP_LOGW("obd", "0131 springt in kurzer Zeit von %d auf %d km – unplausibel, "
+                                    "nicht gezählt", last, km);
                   } else if (d != 0) {
                     ESP_LOGW("obd", "0131 springt von %d auf %d km (Fehlerspeicher gelöscht?) "
                                     "-> Zähler neu synchronisiert", last, km);
@@ -1709,6 +1807,45 @@ sensor:
     accuracy_decimals: 0
     update_interval: never
   - platform: template
+    name: "Diesel im Tank"
+    device_id: dev_obd
+    id: obd_fuel_l
+    unit_of_measurement: "L"
+    device_class: volume_storage
+    state_class: measurement
+    icon: mdi:gas-station
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    name: "AdBlue im Tank"
+    device_id: dev_obd
+    id: obd_def_l
+    unit_of_measurement: "L"
+    device_class: volume_storage
+    state_class: measurement
+    icon: mdi:water
+    accuracy_decimals: 1
+    update_interval: never
+  - platform: template
+    name: "Durchschnittsverbrauch"
+    device_id: dev_obd
+    id: obd_avg_l100
+    unit_of_measurement: "l/100km"
+    state_class: measurement
+    icon: mdi:fuel
+    accuracy_decimals: 1
+    update_interval: never
+  - platform: template
+    name: "Reichweite Diesel"
+    device_id: dev_obd
+    id: obd_range
+    unit_of_measurement: "km"
+    device_class: distance
+    state_class: measurement
+    icon: mdi:map-marker-distance
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
     name: "Strecke seit Fehlerspeicher-Löschen"
     device_id: dev_obd
     id: obd_dist_clr
@@ -2343,9 +2480,9 @@ interval:
                   - script.execute: { id: send_cmd, cmd: "018B" }
                   - script.execute: { id: send_cmd, cmd: "017A" }
                   # km-Zähler: funktional, nur Antwort von Motorsteuergerät 10 annehmen
-                  - script.execute: { id: send_cmd, cmd: "ATCRA${engine_rx}" }
+                  - script.execute: { id: send_cmd, cmd: "ATSH${engine_hdr}" }
                   - script.execute: { id: send_cmd, cmd: "0131" }
-                  - script.execute: { id: send_cmd, cmd: "ATAR" }
+                  - script.execute: { id: send_cmd, cmd: "ATSH${default_hdr}" }
 
   # Motor steht: Adapterspannung jede Sekunde (ATRV misst im Adapter,
   # belastet den CAN-Bus nicht) – für Bordspannung und Startspannung
@@ -2479,6 +2616,55 @@ number:
       - component.update: oled
 
   # ---- OBD: Kilometerstand setzen ----
+  - platform: template
+    id: tank_diesel
+    name: "Tankgröße Diesel"
+    device_id: dev_obd
+    icon: mdi:gas-station
+    entity_category: config
+    mode: box
+    min_value: 20
+    max_value: 200
+    step: 1
+    initial_value: 90
+    restore_value: true
+    optimistic: true
+    unit_of_measurement: "L"
+    on_value:
+      - script.execute: publish_tank_liters
+
+  - platform: template
+    id: tank_adblue
+    name: "Tankgröße AdBlue"
+    device_id: dev_obd
+    icon: mdi:water
+    entity_category: config
+    mode: box
+    min_value: 5
+    max_value: 50
+    step: 1
+    initial_value: 19
+    restore_value: true
+    optimistic: true
+    unit_of_measurement: "L"
+    on_value:
+      - script.execute: publish_tank_liters
+
+  - platform: template
+    id: speedo_offset
+    name: "Tacho-Ausgleich"
+    device_id: dev_obd
+    icon: mdi:speedometer
+    entity_category: config
+    mode: box
+    min_value: 0
+    max_value: 15
+    step: 1
+    initial_value: 4
+    restore_value: true
+    optimistic: true
+    unit_of_measurement: "km/h"
+
   - platform: template
     name: "Kilometerstand setzen"
     device_id: dev_obd
